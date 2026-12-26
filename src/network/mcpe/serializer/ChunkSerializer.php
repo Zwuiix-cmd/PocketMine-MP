@@ -23,7 +23,9 @@ declare(strict_types=1);
 
 namespace pocketmine\network\mcpe\serializer;
 
+use pmmp\encoding\BE;
 use pmmp\encoding\Byte;
+use pmmp\encoding\ByteBufferReader;
 use pmmp\encoding\ByteBufferWriter;
 use pmmp\encoding\VarInt;
 use pocketmine\block\tile\Spawnable;
@@ -37,6 +39,8 @@ use pocketmine\world\format\Chunk;
 use pocketmine\world\format\PalettedBlockArray;
 use pocketmine\world\format\SubChunk;
 use function count;
+use function str_repeat;
+use function unpack;
 
 final class ChunkSerializer{
 	private function __construct(){
@@ -109,6 +113,82 @@ final class ChunkSerializer{
 			$stream->writeByteArray(self::serializeTiles($chunk));
 		}
 		return $stream->getData();
+	}
+
+	/**
+	 * Encodes a terrain snapshot produced by FastChunkSerializer::serializeTerrain().
+	 * The snapshot contains every subchunk in ascending Y order.
+	 *
+	 * @phpstan-param DimensionIds::* $dimensionId
+	 * @return array{int, string} subchunk count and full chunk payload
+	 */
+	public static function serializeFullChunkFromTerrain(string $terrain, int $dimensionId, BlockTranslator $blockTranslator, string $tiles) : array{
+		[$minSubChunkIndex, $maxSubChunkIndex] = self::getDimensionChunkBounds($dimensionId);
+		$reader = new ByteBufferReader($terrain);
+		Byte::readUnsigned($reader); //terrain flags
+		$sectionCount = Byte::readUnsigned($reader);
+		$blocks = new ByteBufferWriter();
+		$biomes = new ByteBufferWriter();
+		$biomeIdMap = LegacyBiomeIdToStringIdMap::getInstance();
+		$subChunkCount = 0;
+		$pendingEmpty = 0;
+
+		for($i = 0; $i < $sectionCount; ++$i){
+			$y = Byte::readSigned($reader);
+			if($y > $maxSubChunkIndex){
+				break;
+			}
+			BE::readUnsignedInt($reader); //empty block ID
+			$layerCount = Byte::readUnsigned($reader);
+			$inBounds = $y >= $minSubChunkIndex;
+			if($inBounds){
+				if($layerCount === 0){
+					//Only write empty subchunks if a later subchunk has block layers.
+					++$pendingEmpty;
+				}else{
+					if($pendingEmpty > 0){
+						$blocks->writeByteArray(str_repeat("\x08\x00", $pendingEmpty));
+						$pendingEmpty = 0;
+					}
+					$subChunkCount = $y - $minSubChunkIndex + 1;
+					Byte::writeUnsigned($blocks, 8); //version
+					Byte::writeUnsigned($blocks, $layerCount);
+				}
+			}
+
+			//The biome palette follows the block layers even in empty subchunks.
+			for($layer = 0; $layer <= $layerCount; ++$layer){
+				$bits = Byte::readUnsigned($reader);
+				$wordSize = PalettedBlockArray::getExpectedWordArraySize($bits);
+				if(!$inBounds){
+					$reader->setOffset($reader->getOffset() + $wordSize);
+					$paletteSize = BE::readUnsignedInt($reader);
+					$reader->setOffset($reader->getOffset() + $paletteSize);
+					continue;
+				}
+
+				$isBiome = $layer === $layerCount;
+				$stream = $isBiome ? $biomes : $blocks;
+				Byte::writeUnsigned($stream, ($bits << 1) | 1);
+				if($bits !== 0){
+					$stream->writeByteArray($reader->readByteArray($wordSize));
+				}
+				$paletteSize = BE::readUnsignedInt($reader);
+				if($bits !== 0){
+					VarInt::writeSignedInt($stream, $paletteSize >> 2);
+				}
+				/** @var int[] $palette */
+				$palette = unpack("L*", $reader->readByteArray($paletteSize));
+				foreach($palette as $id){
+					$networkId = $isBiome ?
+						($biomeIdMap->legacyToString($id) !== null ? $id : BiomeIds::OCEAN) :
+						$blockTranslator->internalIdToNetworkId($id);
+					VarInt::writeSignedInt($stream, $networkId);
+				}
+			}
+		}
+
+		return [$subChunkCount, $blocks->getData() . $biomes->getData() . "\x00" . $tiles]; //zero border blocks
 	}
 
 	public static function serializeSubChunk(SubChunk $subChunk, BlockTranslator $blockTranslator, ByteBufferWriter $stream, bool $persistentBlockStates) : void{
