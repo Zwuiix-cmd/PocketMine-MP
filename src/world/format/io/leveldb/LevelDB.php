@@ -68,6 +68,7 @@ use function ord;
 use function str_repeat;
 use function strlen;
 use function substr;
+use function substr_compare;
 use function trim;
 use function unpack;
 use const LEVELDB_ZLIB_RAW_COMPRESSION;
@@ -84,6 +85,19 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 	protected const CURRENT_LEVEL_SUBCHUNK_VERSION = WorldDataVersions::SUBCHUNK;
 
 	private const CAVES_CLIFFS_EXPERIMENTAL_SUBCHUNK_KEY_OFFSET = 4;
+
+	private const BLOCK_STATE_READ_PREFIX_BYTES = 40;
+	private const BLOCK_STATE_READ_MAX_BYTES = 1024;
+	private const BLOCK_STATE_READ_MAX_ENTRIES = 2048;
+	private const BLOCK_STATE_READ_MAX_PER_PREFIX = 8;
+	private const BLOCK_STATE_WRITE_MAX_BYTES = 4096;
+	private const BLOCK_STATE_WRITE_MAX_ENTRIES = 4096;
+
+	/** @var array<string, list<array{string, int}>> */
+	private array $blockStateReadCache = [];
+	private int $blockStateReadCacheSize = 0;
+	/** @var array<int, string> */
+	private array $blockStateWriteCache = [];
 
 	protected \LevelDB $db;
 
@@ -150,6 +164,11 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 	 * @throws CorruptedChunkException
 	 */
 	protected function deserializeBlockPalette(BinaryStream $stream, \Logger $logger) : PalettedBlockArray{
+		return $this->decodeBlockPalette($stream, $logger, false);
+	}
+
+	/** @throws CorruptedChunkException */
+	private function decodeBlockPalette(BinaryStream $stream, \Logger $logger, bool $cacheBlockStates) : PalettedBlockArray{
 		$bitsPerBlock = $stream->getByte() >> 1;
 
 		try{
@@ -157,7 +176,7 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		}catch(\InvalidArgumentException $e){
 			throw new CorruptedChunkException("Failed to deserialize paletted storage: " . $e->getMessage(), 0, $e);
 		}
-		$nbt = new LittleEndianNbtSerializer();
+		$nbt = null;
 		$palette = [];
 
 		if($bitsPerBlock === 0){
@@ -183,17 +202,34 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 					throw new CorruptedChunkException("CustomItemAPI borked 0 bpb palette should always have a length of 1");
 				}
 				$logger->error("Unexpected palette size for 0 bpb palette");
+				$cacheBlockStates = false;
 			}
 		}else{
 			$paletteSize = $stream->getLInt();
 		}
 
 		$blockDecodeErrors = [];
+		$buffer = $stream->getBuffer();
+		$bufferSize = strlen($buffer);
 
 		for($i = 0; $i < $paletteSize; ++$i){
+			$start = $stream->getOffset();
+			$prefix = null;
+			if($cacheBlockStates && $bufferSize - $start >= self::BLOCK_STATE_READ_PREFIX_BYTES){
+				$prefix = substr($buffer, $start, self::BLOCK_STATE_READ_PREFIX_BYTES);
+				// A prefix only selects candidates. Match the complete root before skipping any bytes.
+				foreach($this->blockStateReadCache[$prefix] ?? [] as [$bytes, $stateId]){
+					$length = strlen($bytes);
+					if($bufferSize - $start >= $length && substr_compare($buffer, $bytes, $start, $length) === 0){
+						$palette[] = $stateId;
+						$stream->setOffset($start + $length);
+						continue 2;
+					}
+				}
+			}
 			try{
-				$offset = $stream->getOffset();
-				$blockStateNbt = $nbt->read($stream->getBuffer(), $offset)->mustGetCompoundTag();
+				$offset = $start;
+				$blockStateNbt = ($nbt ??= new LittleEndianNbtSerializer())->read($buffer, $offset)->mustGetCompoundTag();
 				$stream->setOffset($offset);
 			}catch(NbtDataException $e){
 				//NBT borked, unrecoverable
@@ -211,7 +247,16 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 				continue;
 			}
 			try{
-				$palette[] = $this->blockStateDeserializer->deserialize($blockStateData);
+				$stateId = $this->blockStateDeserializer->deserialize($blockStateData);
+				$palette[] = $stateId;
+				$length = $offset - $start;
+				if($prefix !== null && $length >= self::BLOCK_STATE_READ_PREFIX_BYTES &&
+					$length <= self::BLOCK_STATE_READ_MAX_BYTES &&
+					$this->blockStateReadCacheSize < self::BLOCK_STATE_READ_MAX_ENTRIES &&
+					count($this->blockStateReadCache[$prefix] ?? []) < self::BLOCK_STATE_READ_MAX_PER_PREFIX){
+					$this->blockStateReadCache[$prefix][] = [substr($buffer, $start, $length), $stateId];
+					++$this->blockStateReadCacheSize;
+				}
 			}catch(UnsupportedBlockStateException $e){
 				$blockDecodeErrors[$e->getMessage()][] = $i;
 				$palette[] = $this->blockStateDeserializer->deserialize(GlobalBlockStateHandlers::getUnknownBlockStateData());
@@ -242,12 +287,17 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		if($blocks->getBitsPerBlock() !== 0){
 			$stream->putLInt(count($palette));
 		}
-		$tags = [];
+		$nbt = new LittleEndianNbtSerializer();
 		foreach($palette as $p){
-			$tags[] = new TreeRoot($this->blockStateSerializer->serialize($p)->toNbt());
+			$bytes = $this->blockStateWriteCache[$p] ?? null;
+			if($bytes === null){
+				$bytes = $nbt->write(new TreeRoot($this->blockStateSerializer->serialize($p)->toNbt()));
+				if(count($this->blockStateWriteCache) < self::BLOCK_STATE_WRITE_MAX_ENTRIES && strlen($bytes) <= self::BLOCK_STATE_WRITE_MAX_BYTES){
+					$this->blockStateWriteCache[$p] = $bytes;
+				}
+			}
+			$stream->put($bytes);
 		}
-
-		$stream->put((new LittleEndianNbtSerializer())->writeMultiple($tags));
 	}
 
 	/**
@@ -543,7 +593,11 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 
 				$storages = [];
 				for($k = 0; $k < $storageCount; ++$k){
-					$storages[] = $this->deserializeBlockPalette($binaryStream, $logger);
+					// Subclasses may override deserializeBlockPalette().
+					$storages[] = $this::class === self::class && $k + 1 === $storageCount &&
+						$chunkVersion === self::CURRENT_LEVEL_CHUNK_VERSION && $subChunkVersion === self::CURRENT_LEVEL_SUBCHUNK_VERSION ?
+						$this->decodeBlockPalette($binaryStream, $logger, true) :
+						$this->deserializeBlockPalette($binaryStream, $logger);
 				}
 				return new SubChunk(Block::EMPTY_STATE_ID, $storages, $biomePalette);
 			default:
@@ -768,6 +822,9 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		if(($dirtyFlags & Chunk::DIRTY_FLAG_BLOCKS) !== 0){
 
 			foreach($subChunks as $y => $subChunk){
+				if(!$chunkData->isBlockSectionDirty($y)){
+					continue;
+				}
 				$key = $index . ChunkDataKey::SUBCHUNK . chr($y & 0xff);
 				if($subChunk->isEmptyAuthoritative()){
 					$write->delete($key);
