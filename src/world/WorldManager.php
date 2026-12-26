@@ -54,6 +54,7 @@ use function strval;
 use function trim;
 
 class WorldManager{
+	private const AUTO_SAVE_CHUNKS_PER_TICK = 32;
 	public const TICKS_PER_AUTOSAVE = 300 * Server::TARGET_TICKS_PER_SECOND;
 
 	/**
@@ -66,6 +67,7 @@ class WorldManager{
 	private bool $autoSave = true;
 	private int $autoSaveTicks = self::TICKS_PER_AUTOSAVE;
 	private int $autoSaveTicker = 0;
+	private int $nextAutoSaveWorld = 0;
 
 	public function __construct(
 		private Server $server,
@@ -358,11 +360,18 @@ class WorldManager{
 
 		if($this->autoSave && ++$this->autoSaveTicker >= $this->autoSaveTicks){
 			$this->autoSaveTicker = 0;
-			$this->server->getLogger()->debug("[Auto Save] Saving worlds...");
-			$start = microtime(true);
 			$this->doAutoSave();
-			$time = microtime(true) - $start;
-			$this->server->getLogger()->debug("[Auto Save] Save completed in " . ($time >= 1 ? round($time, 3) . "s" : round($time * 1000) . "ms"));
+		}
+		// Rotate the first world so large saves cannot starve the others.
+		$ids = array_keys($this->worlds);
+		$count = count($ids);
+		$budget = self::AUTO_SAVE_CHUNKS_PER_TICK;
+		for($i = 0; $i < $count && $budget > 0; ++$i){
+			$id = $ids[$this->nextAutoSaveWorld % $count];
+			$this->nextAutoSaveWorld = ($this->nextAutoSaveWorld + 1) % $count;
+			if(isset($this->worlds[$id])){
+				$budget = $this->worlds[$id]->continueAutoSave($budget);
+			}
 		}
 	}
 
@@ -398,7 +407,7 @@ class WorldManager{
 					$player->save();
 				}
 			}
-			$world->save(false);
+			$world->beginAutoSave();
 		}
 	}
 }
