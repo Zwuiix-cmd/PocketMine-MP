@@ -266,7 +266,7 @@ class Player extends Human implements CommandSender, ChunkListener, IPlayer, Nev
 	protected int $spawnThreshold;
 	protected int $spawnChunkLoadCount = 0;
 	protected int $chunksPerTick;
-	private int $burstChunksPerTick;
+	private int $burstChunksPerTick = 0;
 	protected ChunkSelector $chunkSelector;
 	protected ChunkLoader $chunkLoader;
 	protected ChunkTicker $chunkTicker;
@@ -875,7 +875,7 @@ class Player extends Human implements CommandSender, ChunkListener, IPlayer, Nev
 		$world = $this->getWorld();
 
 		$limit = $this->chunksPerTick;
-		if($this->burstChunksPerTick > $limit && $this->server->getTickUsage() < 60 && $this->server->getTickUsageAverage() < 60){
+		if($limit > 0 && $this->burstChunksPerTick > $limit && $this->server->getTickUsage() < 60 && $this->server->getTickUsageAverage() < 60){
 			$limit = $this->burstChunksPerTick;
 		}
 		$limit -= count($this->activeChunkGenerationRequests);

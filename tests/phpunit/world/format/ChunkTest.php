@@ -27,23 +27,6 @@ use PHPUnit\Framework\TestCase;
 
 class ChunkTest extends TestCase{
 
-	public function testDirtyBlockSections() : void{
-		$chunk = new Chunk([], true);
-		$all = (1 << Chunk::MAX_SUBCHUNKS) - 1;
-		self::assertSame($all, $chunk->getDirtyBlockSections());
-		$chunk->clearTerrainDirtyFlags();
-		$chunk->setBiomeId(0, 0, 0, 1);
-		self::assertSame(0, $chunk->getDirtyBlockSections());
-		$chunk->setBlockStateId(0, -64, 0, 1);
-		$chunk->setBlockStateId(0, 319, 0, 1);
-		self::assertSame(1 | (1 << 23), $chunk->getDirtyBlockSections());
-		$chunk->setTerrainDirtyFlag(Chunk::DIRTY_FLAG_BLOCKS, false);
-		$chunk->setSubChunk(-1, null);
-		self::assertSame(8, $chunk->getDirtyBlockSections());
-		$chunk->setTerrainDirtyFlag(Chunk::DIRTY_FLAG_BLOCKS, true);
-		self::assertSame($all, $chunk->getDirtyBlockSections());
-	}
-
 	public function testClone() : void{
 		$chunk = new Chunk([], false);
 		$chunk->setBlockStateId(0, 0, 0, 1);

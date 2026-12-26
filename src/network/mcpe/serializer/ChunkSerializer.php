@@ -36,6 +36,7 @@ use pocketmine\network\mcpe\convert\BlockTranslator;
 use pocketmine\network\mcpe\protocol\serializer\NetworkNbtSerializer;
 use pocketmine\network\mcpe\protocol\types\DimensionIds;
 use pocketmine\world\format\Chunk;
+use pocketmine\world\format\io\FastChunkSerializer;
 use pocketmine\world\format\PalettedBlockArray;
 use pocketmine\world\format\SubChunk;
 use function count;
@@ -116,8 +117,7 @@ final class ChunkSerializer{
 	}
 
 	/**
-	 * Encodes a terrain snapshot produced by FastChunkSerializer::serializeTerrain().
-	 * The snapshot contains every subchunk in ascending Y order.
+	 * @internal Encodes a snapshot produced by FastChunkSerializer::serializeTerrain().
 	 *
 	 * @phpstan-param DimensionIds::* $dimensionId
 	 * @return array{int, string} subchunk count and full chunk payload
@@ -133,10 +133,14 @@ final class ChunkSerializer{
 		$subChunkCount = 0;
 		$pendingEmpty = 0;
 
-		for($i = 0; $i < $sectionCount; ++$i){
-			$y = Byte::readSigned($reader);
-			if($y > $maxSubChunkIndex){
-				break;
+		for($y = Chunk::MIN_SUBCHUNK_INDEX; $y <= $maxSubChunkIndex; ++$y){
+			if($sectionCount !== Chunk::MAX_SUBCHUNKS || Byte::readSigned($reader) !== $y){
+				// Chunk subclasses can return sparse or unordered sections. Restore their Y indexes and missing biomes.
+				$chunk = FastChunkSerializer::deserializeTerrain($terrain);
+				return [
+					self::getSubChunkCount($chunk, $dimensionId),
+					self::serializeFullChunk($chunk, $dimensionId, $blockTranslator, $tiles)
+				];
 			}
 			BE::readUnsignedInt($reader); //empty block ID
 			$layerCount = Byte::readUnsigned($reader);

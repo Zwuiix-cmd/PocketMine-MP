@@ -202,8 +202,8 @@ chunk-sending:
   #To change server normal render distance, change view-distance in server.properties.
   #Amount of chunks sent to players per tick
   per-tick: 4
-  #Optional burst limit when both recent and last tick usage are below 60%.
-  #Set to 8 to accelerate loading on servers with spare capacity. 0 disables bursts.
+  #Optional per-player limit when the last and average tick usage are both below 60%.
+  #Values at or below per-tick disable bursts. Higher values can increase peak server load.
   burst-per-tick: 0
   #Radius of chunks that need to be sent before spawning the player
   spawn-radius: 4
@@ -223,9 +223,9 @@ chunk-ticking:
 chunk-generation:
   #Max. amount of chunks in the waiting queue to be populated
   population-queue-size: 32
-  #Keep one async worker free of terrain generation for chunk sends and other tasks.
-  #Ignored on single-worker servers. Disabling this can improve generation throughput.
-  reserve-worker: true
+  #Exclude one worker from terrain generation so other tasks can run sooner.
+  #This can reduce generation throughput. Has no effect with only one worker.
+  reserve-worker: false
 
 ticks-per:
   autosave: 6000

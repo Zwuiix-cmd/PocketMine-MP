@@ -93,7 +93,7 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 	private const BLOCK_STATE_WRITE_MAX_BYTES = 4096;
 	private const BLOCK_STATE_WRITE_MAX_ENTRIES = 4096;
 
-	/** @var array<string, list<array{string, int}>> */
+	/** @var array<string, list<array{string, CompoundTag}>> */
 	private array $blockStateReadCache = [];
 	private int $blockStateReadCacheSize = 0;
 	/** @var array<int, string> */
@@ -215,25 +215,29 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		for($i = 0; $i < $paletteSize; ++$i){
 			$start = $stream->getOffset();
 			$prefix = null;
+			$blockStateNbt = null;
 			if($cacheBlockStates && $bufferSize - $start >= self::BLOCK_STATE_READ_PREFIX_BYTES){
 				$prefix = substr($buffer, $start, self::BLOCK_STATE_READ_PREFIX_BYTES);
 				// A prefix only selects candidates. Match the complete root before skipping any bytes.
-				foreach($this->blockStateReadCache[$prefix] ?? [] as [$bytes, $stateId]){
+				foreach($this->blockStateReadCache[$prefix] ?? [] as [$bytes, $tag]){
 					$length = strlen($bytes);
 					if($bufferSize - $start >= $length && substr_compare($buffer, $bytes, $start, $length) === 0){
-						$palette[] = $stateId;
+						// Plugins can replace mappings and add upgrade schemas after a chunk has been loaded.
+						$blockStateNbt = $tag;
+						$prefix = null;
 						$stream->setOffset($start + $length);
-						continue 2;
+						break;
 					}
 				}
 			}
-			try{
-				$offset = $start;
-				$blockStateNbt = ($nbt ??= new LittleEndianNbtSerializer())->read($buffer, $offset)->mustGetCompoundTag();
-				$stream->setOffset($offset);
-			}catch(NbtDataException $e){
-				//NBT borked, unrecoverable
-				throw new CorruptedChunkException("Invalid blockstate NBT at offset $i in paletted storage: " . $e->getMessage(), 0, $e);
+			if($blockStateNbt === null){
+				try{
+					$offset = $start;
+					$blockStateNbt = ($nbt ??= new LittleEndianNbtSerializer())->read($buffer, $offset)->mustGetCompoundTag();
+					$stream->setOffset($offset);
+				}catch(NbtDataException $e){
+					throw new CorruptedChunkException("Invalid blockstate NBT at offset $i in paletted storage: " . $e->getMessage(), 0, $e);
+				}
 			}
 
 			//TODO: remember data for unknown states so we can implement them later
@@ -247,14 +251,13 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 				continue;
 			}
 			try{
-				$stateId = $this->blockStateDeserializer->deserialize($blockStateData);
-				$palette[] = $stateId;
-				$length = $offset - $start;
+				$palette[] = $this->blockStateDeserializer->deserialize($blockStateData);
+				$length = $stream->getOffset() - $start;
 				if($prefix !== null && $length >= self::BLOCK_STATE_READ_PREFIX_BYTES &&
 					$length <= self::BLOCK_STATE_READ_MAX_BYTES &&
 					$this->blockStateReadCacheSize < self::BLOCK_STATE_READ_MAX_ENTRIES &&
 					count($this->blockStateReadCache[$prefix] ?? []) < self::BLOCK_STATE_READ_MAX_PER_PREFIX){
-					$this->blockStateReadCache[$prefix][] = [substr($buffer, $start, $length), $stateId];
+					$this->blockStateReadCache[$prefix][] = [substr($buffer, $start, $length), $blockStateNbt];
 					++$this->blockStateReadCacheSize;
 				}
 			}catch(UnsupportedBlockStateException $e){
@@ -287,12 +290,15 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		if($blocks->getBitsPerBlock() !== 0){
 			$stream->putLInt(count($palette));
 		}
-		$nbt = new LittleEndianNbtSerializer();
+		$nbt = null;
 		foreach($palette as $p){
 			$bytes = $this->blockStateWriteCache[$p] ?? null;
 			if($bytes === null){
-				$bytes = $nbt->write(new TreeRoot($this->blockStateSerializer->serialize($p)->toNbt()));
-				if(count($this->blockStateWriteCache) < self::BLOCK_STATE_WRITE_MAX_ENTRIES && strlen($bytes) <= self::BLOCK_STATE_WRITE_MAX_BYTES){
+				$bytes = ($nbt ??= new LittleEndianNbtSerializer())->write(new TreeRoot($this->blockStateSerializer->serialize($p)->toNbt()));
+				// A subclass can replace its serializer at any time.
+				if($this::class === self::class &&
+					count($this->blockStateWriteCache) < self::BLOCK_STATE_WRITE_MAX_ENTRIES &&
+					strlen($bytes) <= self::BLOCK_STATE_WRITE_MAX_BYTES){
 					$this->blockStateWriteCache[$p] = $bytes;
 				}
 			}
@@ -822,9 +828,6 @@ class LevelDB extends BaseWorldProvider implements WritableWorldProvider{
 		if(($dirtyFlags & Chunk::DIRTY_FLAG_BLOCKS) !== 0){
 
 			foreach($subChunks as $y => $subChunk){
-				if(!$chunkData->isBlockSectionDirty($y)){
-					continue;
-				}
 				$key = $index . ChunkDataKey::SUBCHUNK . chr($y & 0xff);
 				if($subChunk->isEmptyAuthoritative()){
 					$write->delete($key);

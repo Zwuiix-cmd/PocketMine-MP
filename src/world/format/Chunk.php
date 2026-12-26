@@ -47,8 +47,6 @@ class Chunk{
 	public const COORD_MASK = SubChunk::COORD_MASK;
 
 	private int $terrainDirtyFlags = self::DIRTY_FLAGS_ALL;
-	private const ALL_BLOCK_SECTIONS = (1 << self::MAX_SUBCHUNKS) - 1;
-	private int $dirtyBlockSections = self::ALL_BLOCK_SECTIONS;
 
 	protected ?bool $lightPopulated = false;
 	protected bool $terrainPopulated = false;
@@ -108,9 +106,8 @@ class Chunk{
 	 * Sets the blockstate at the given coordinate by internal ID.
 	 */
 	public function setBlockStateId(int $x, int $y, int $z, int $block) : void{
-		$section = $y >> SubChunk::COORD_BIT_SIZE;
-		$this->getSubChunk($section)->setBlockStateId($x, $y & SubChunk::COORD_MASK, $z, $block);
-		$this->markBlockSectionDirty($section);
+		$this->getSubChunk($y >> SubChunk::COORD_BIT_SIZE)->setBlockStateId($x, $y & SubChunk::COORD_MASK, $z, $block);
+		$this->terrainDirtyFlags |= self::DIRTY_FLAG_BLOCKS;
 	}
 
 	/**
@@ -194,7 +191,7 @@ class Chunk{
 
 	public function setPopulated(bool $value = true) : void{
 		$this->terrainPopulated = $value;
-		$this->setTerrainDirtyFlag(self::DIRTY_FLAG_BLOCKS, true);
+		$this->terrainDirtyFlags |= self::DIRTY_FLAG_BLOCKS;
 	}
 
 	public function addTile(Tile $tile) : void{
@@ -270,20 +267,7 @@ class Chunk{
 		return $this->terrainDirtyFlags;
 	}
 
-	private function markBlockSectionDirty(int $y) : void{
-		$this->terrainDirtyFlags |= self::DIRTY_FLAG_BLOCKS;
-		$this->dirtyBlockSections |= 1 << ($y - self::MIN_SUBCHUNK_INDEX);
-	}
-
-	/** @internal Bit zero represents MIN_SUBCHUNK_INDEX. */
-	public function getDirtyBlockSections() : int{
-		return $this->dirtyBlockSections;
-	}
-
 	public function setTerrainDirtyFlag(int $flag, bool $value) : void{
-		if(($flag & self::DIRTY_FLAG_BLOCKS) !== 0){
-			$this->dirtyBlockSections = $value ? self::ALL_BLOCK_SECTIONS : 0;
-		}
 		if($value){
 			$this->terrainDirtyFlags |= $flag;
 		}else{
@@ -292,11 +276,11 @@ class Chunk{
 	}
 
 	public function setTerrainDirty() : void{
-		$this->setTerrainDirtyFlag(self::DIRTY_FLAGS_ALL, true);
+		$this->terrainDirtyFlags = self::DIRTY_FLAGS_ALL;
 	}
 
 	public function clearTerrainDirtyFlags() : void{
-		$this->setTerrainDirtyFlag(self::DIRTY_FLAGS_ALL, false);
+		$this->terrainDirtyFlags = self::DIRTY_FLAGS_NONE;
 	}
 
 	public function getSubChunk(int $y) : SubChunk{
@@ -315,8 +299,7 @@ class Chunk{
 		}
 
 		$this->subChunks[$y - self::MIN_SUBCHUNK_INDEX] = $subChunk ?? new SubChunk(Block::EMPTY_STATE_ID, [], new PalettedBlockArray(BiomeIds::OCEAN));
-		$this->markBlockSectionDirty($y);
-		$this->terrainDirtyFlags |= self::DIRTY_FLAG_BIOMES;
+		$this->terrainDirtyFlags |= self::DIRTY_FLAG_BLOCKS;
 	}
 
 	/**

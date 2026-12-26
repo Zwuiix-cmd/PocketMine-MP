@@ -39,6 +39,7 @@ use pocketmine\world\format\Chunk;
 use pocketmine\world\format\io\FastChunkSerializer;
 use pocketmine\world\format\PalettedBlockArray;
 use pocketmine\world\format\SubChunk;
+use function array_reverse;
 use function chr;
 
 class ChunkSerializerTest extends TestCase{
@@ -76,7 +77,27 @@ class ChunkSerializerTest extends TestCase{
 	}
 
 	public function testChunkRequestTaskProducesIdenticalBatch() : void{
-		$chunk = self::makeChunk();
+		$this->assertIdenticalBatch(self::makeChunk());
+	}
+
+	public function testUnorderedAndSparseSubChunks() : void{
+		$reversed = new class([], true) extends Chunk{
+			public function getSubChunks() : array{
+				return array_reverse(parent::getSubChunks(), true);
+			}
+		};
+		$sparse = new class([], true) extends Chunk{
+			public function getSubChunks() : array{
+				return [0 => $this->getSubChunk(0)];
+			}
+		};
+		foreach([$reversed, $sparse] as $chunk){
+			$chunk->setBlockStateId(1, 0, 1, VanillaBlocks::STONE()->getStateId());
+			$this->assertIdenticalBatch($chunk);
+		}
+	}
+
+	private function assertIdenticalBatch(Chunk $chunk) : void{
 		$restored = FastChunkSerializer::deserializeTerrain(FastChunkSerializer::serializeTerrain($chunk));
 		$translator = TypeConverter::getInstance()->getBlockTranslator();
 		$compressor = new ZlibCompressor(6, 256, ZlibCompressor::DEFAULT_MAX_DECOMPRESSION_SIZE);

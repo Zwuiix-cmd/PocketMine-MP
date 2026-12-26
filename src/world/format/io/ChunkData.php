@@ -24,7 +24,6 @@ declare(strict_types=1);
 namespace pocketmine\world\format\io;
 
 use pocketmine\nbt\tag\CompoundTag;
-use pocketmine\world\format\Chunk;
 use pocketmine\world\format\SubChunk;
 
 final class ChunkData{
@@ -42,8 +41,7 @@ final class ChunkData{
 		private array $subChunks,
 		private bool $populated,
 		private array $entityNBT,
-		private array $tileNBT,
-		private int $dirtyBlockSections = -1
+		private array $tileNBT
 	){}
 
 	/**
@@ -51,11 +49,6 @@ final class ChunkData{
 	 * @phpstan-return array<int, SubChunk>
 	 */
 	public function getSubChunks() : array{ return $this->subChunks; }
-
-	/** @internal Explicit exports and conversions default to writing all sections. */
-	public function isBlockSectionDirty(int $y) : bool{
-		return ($this->dirtyBlockSections & (1 << ($y - Chunk::MIN_SUBCHUNK_INDEX))) !== 0;
-	}
 
 	public function isPopulated() : bool{ return $this->populated; }
 

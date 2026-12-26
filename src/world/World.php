@@ -115,7 +115,6 @@ use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_merge;
-use function array_pop;
 use function array_sum;
 use function array_values;
 use function assert;
@@ -357,10 +356,6 @@ class World implements ChunkManager{
 	private readonly GeneratorExecutor $generatorExecutor;
 
 	private bool $autoSave = true;
-	/** @var list<int> Chunk hashes, never references to potentially unloaded chunks. */
-	private array $pendingAutoSave = [];
-	/** @var array<int, true> Reconcile entity transfers across batches before finishing. */
-	private array $autoSaveEntityChanges = [];
 
 	private int $sleepTicks = 0;
 
@@ -529,7 +524,7 @@ class World implements ChunkManager{
 				$this->workerPool,
 				$executorSetupParameters,
 				$this->worldId,
-				$cfg->getPropertyBool(YmlServerProperties::CHUNK_GENERATION_RESERVE_WORKER, true)
+				$cfg->getPropertyBool(YmlServerProperties::CHUNK_GENERATION_RESERVE_WORKER, false)
 			);
 
 		$this->chunkPopulationRequestQueue = new \SplQueue();
@@ -795,9 +790,6 @@ class World implements ChunkManager{
 
 	public function setAutoSave(bool $value) : void{
 		$this->autoSave = $value;
-		if(!$value){
-			$this->pendingAutoSave = $this->autoSaveEntityChanges = [];
-		}
 	}
 
 	/**
@@ -1486,71 +1478,17 @@ class World implements ChunkManager{
 		return true;
 	}
 
-	private function writeChunk(int $x, int $z, Chunk $chunk) : void{
-		$entities = array_filter($this->getChunkEntities($x, $z), fn(Entity $e) => $e->canSaveWithChunk());
-		$this->provider->saveChunk($x, $z, new ChunkData(
-			$chunk->getSubChunks(),
-			$chunk->isPopulated(),
-			array_map(fn(Entity $e) => $e->saveNBT(), array_values($entities)),
-			array_map(fn(Tile $t) => $t->saveNBT(), array_values($chunk->getTiles())),
-			$chunk->getDirtyBlockSections()
-		), $chunk->getTerrainDirtyFlags());
-	}
-
-	/** @internal Manual saves and shutdown still flush synchronously. */
-	public function beginAutoSave() : void{
-		if(!$this->autoSave || $this->pendingAutoSave !== []){
-			return;
-		}
-		(new WorldSaveEvent($this))->call();
-		if(!$this->isLoaded() || !$this->getAutoSave()){
-			return;
-		}
-		$this->pendingAutoSave = array_keys($this->chunks);
-		$this->provider->getWorldData()->setTime($this->time);
-		$this->provider->getWorldData()->save();
-	}
-
-	/** @internal Returns the remaining chunk budget for other worlds. */
-	public function continueAutoSave(int $budget) : int{
-		if($this->pendingAutoSave === [] || $budget <= 0){
-			return $budget;
-		}
-		$this->timings->syncChunkSave->startTiming();
-		try{
-			while($budget > 0 && ($hash = array_pop($this->pendingAutoSave)) !== null){
-				unset($this->autoSaveEntityChanges[$hash]);
-				$this->saveLoadedChunk($hash);
-				--$budget;
-				if($this->pendingAutoSave === [] && $this->autoSaveEntityChanges !== []){
-					// A move between batches can otherwise save an entity twice, or
-					// skip it entirely. Revisit affected chunks within the same budget.
-					$this->pendingAutoSave = array_keys($this->autoSaveEntityChanges);
-					$this->autoSaveEntityChanges = [];
-				}
-			}
-		}finally{
-			$this->timings->syncChunkSave->stopTiming();
-		}
-		return $budget;
-	}
-
-	private function saveLoadedChunk(int $hash) : void{
-		$chunk = $this->chunks[$hash] ?? null;
-		if($chunk !== null){
-			self::getXZ($hash, $x, $z);
-			$this->writeChunk($x, $z, $chunk);
-			$chunk->clearTerrainDirtyFlags();
-		}
-	}
-
 	public function saveChunks() : void{
 		$this->timings->syncChunkSave->startTiming();
 		try{
-			$this->pendingAutoSave = $this->autoSaveEntityChanges = [];
 			foreach($this->chunks as $chunkHash => $chunk){
 				self::getXZ($chunkHash, $chunkX, $chunkZ);
-				$this->writeChunk($chunkX, $chunkZ, $chunk);
+				$this->provider->saveChunk($chunkX, $chunkZ, new ChunkData(
+					$chunk->getSubChunks(),
+					$chunk->isPopulated(),
+					array_map(fn(Entity $e) => $e->saveNBT(), array_values(array_filter($this->getChunkEntities($chunkX, $chunkZ), fn(Entity $e) => $e->canSaveWithChunk()))),
+					array_map(fn(Tile $t) => $t->saveNBT(), array_values($chunk->getTiles())),
+				), $chunk->getTerrainDirtyFlags());
 				$chunk->clearTerrainDirtyFlags();
 			}
 		}finally{
@@ -2880,11 +2818,7 @@ class World implements ChunkManager{
 			throw new \LogicException("Entity " . $entity::class . " is not registered for a save ID in EntityFactory");
 		}
 		$pos = $entity->getPosition()->asVector3();
-		$chunkHash = World::chunkHash($pos->getFloorX() >> Chunk::COORD_BIT_SIZE, $pos->getFloorZ() >> Chunk::COORD_BIT_SIZE);
-		$this->entitiesByChunk[$chunkHash][$entity->getId()] = $entity;
-		if($this->pendingAutoSave !== [] && $entity->canSaveWithChunk()){
-			$this->autoSaveEntityChanges[$chunkHash] = true;
-		}
+		$this->entitiesByChunk[World::chunkHash($pos->getFloorX() >> Chunk::COORD_BIT_SIZE, $pos->getFloorZ() >> Chunk::COORD_BIT_SIZE)][$entity->getId()] = $entity;
 		$this->entityLastKnownPositions[$entity->getId()] = $pos;
 
 		if($entity instanceof Player){
@@ -2915,9 +2849,6 @@ class World implements ChunkManager{
 			}
 		}
 		unset($this->entityLastKnownPositions[$entity->getId()]);
-		if($this->pendingAutoSave !== [] && $entity->canSaveWithChunk()){
-			$this->autoSaveEntityChanges[$chunkHash] = true;
-		}
 
 		if($entity instanceof Player){
 			unset($this->players[$entity->getId()]);
@@ -2968,9 +2899,6 @@ class World implements ChunkManager{
 
 			$newChunkHash = World::chunkHash($newChunkX, $newChunkZ);
 			$this->entitiesByChunk[$newChunkHash][$entity->getId()] = $entity;
-			if($this->pendingAutoSave !== [] && $entity->canSaveWithChunk()){
-				$this->autoSaveEntityChanges[$oldChunkHash] = $this->autoSaveEntityChanges[$newChunkHash] = true;
-			}
 		}
 		$this->entityLastKnownPositions[$entity->getId()] = $newPosition->asVector3();
 	}
@@ -3233,7 +3161,12 @@ class World implements ChunkManager{
 			if($trySave && $this->getAutoSave()){
 				$this->timings->syncChunkSave->startTiming();
 				try{
-					$this->writeChunk($x, $z, $chunk);
+					$this->provider->saveChunk($x, $z, new ChunkData(
+						$chunk->getSubChunks(),
+						$chunk->isPopulated(),
+						array_map(fn(Entity $e) => $e->saveNBT(), array_values(array_filter($this->getChunkEntities($x, $z), fn(Entity $e) => $e->canSaveWithChunk()))),
+						array_map(fn(Tile $t) => $t->saveNBT(), array_values($chunk->getTiles())),
+					), $chunk->getTerrainDirtyFlags());
 				}finally{
 					$this->timings->syncChunkSave->stopTiming();
 				}
